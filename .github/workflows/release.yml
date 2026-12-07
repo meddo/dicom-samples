@@ -1,0 +1,78 @@
+# Every push to main publishes a release: the study zips as they are, and one archive of
+# all of them (dicom-samples.tar.gz, with a RELEASE file naming the version) for whoever
+# wants the whole set in one download. Tags count the commits (v12, v13, ...), so the
+# history of sets stays browsable; GitHub's own "latest" alias always means the newest:
+#
+#   https://github.com/<owner>/dicom-samples/releases/latest/download/dicom-samples.tar.gz
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          fetch-depth: 0
+
+      - name: Name the release
+        id: tag
+        run: |
+          tag="v$(git rev-list --count HEAD)"
+          # a rewritten history can repeat a count: the commit then tells the two apart
+          if gh release view "$tag" > /dev/null 2>&1; then tag="$tag-$(git rev-parse --short HEAD)"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check the zips
+        run: |
+          set -euo pipefail
+          ls -- *.zip > /dev/null
+          for f in *.zip; do
+            # an LFS pointer in place of the archive would ship 133 bytes of text as a study
+            head -c 2 "$f" | grep -q '^PK' || { echo "$f is not a zip (an LFS pointer?)" >&2; exit 1; }
+            [[ "$f" =~ ^[a-z0-9]+(-[a-z0-9]+)*-[0-9]+\.zip$ ]] || { echo "$f: name it <kind>-<images>.zip, see README.md" >&2; exit 1; }
+          done
+
+      - name: Build the archive
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "$TAG"
+            echo "commit $(git rev-parse HEAD)"
+            echo "date $(date -u +%FT%TZ)"
+            echo
+            for f in *.zip; do echo "$f $(stat -c %s "$f")"; done
+          } > RELEASE
+          tar -czf dicom-samples.tar.gz RELEASE -- *.zip
+          {
+            echo "| file | images | size |"
+            echo "|---|---|---|"
+            for f in *.zip; do
+              n="${f%.zip}"; n="${n##*-}"
+              printf '| %s | %s | %s |\n' "$f" "$n" "$(numfmt --to=iec --suffix=B "$(stat -c %s "$f")")"
+            done
+            echo
+            echo "\`dicom-samples.tar.gz\` holds all of them and a \`RELEASE\` file naming this version."
+          } > notes.md
+
+      - name: Publish
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: gh release create "$TAG" dicom-samples.tar.gz *.zip --title "$TAG" --notes-file notes.md
